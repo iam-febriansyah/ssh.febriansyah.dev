@@ -1,0 +1,199 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <title>Web SSH (HTML + JS)</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <style>
+    :root { --bg:#0b1020; --card:#11172a; --text:#e6e8ee; --muted:#93a0b4; --accent:#3ea6ff; }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; font-family: ui-sans-serif,system-ui,Segoe UI,Roboto,Arial;
+      background: var(--bg); color: var(--text); display: grid; min-height: 100vh;
+      grid-template-rows: auto 1fr;
+    }
+    header {
+      padding: 12px 16px; background: #0d1428; border-bottom: 1px solid #1b2747;
+      display:flex; align-items:center; gap:12px; flex-wrap:wrap;
+    }
+    header input, header textarea, header button, header select {
+      background: var(--card); border: 1px solid #1e2a48; color: var(--text);
+      padding: 8px 10px; border-radius: 8px; outline: none; font-size: 14px;
+    }
+    header input::placeholder, header textarea::placeholder { color: #7f8aa3; }
+    header .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+    header .row > * { min-width: 120px; }
+    header .row .short { width: 90px; }
+    button.primary { border-color: #206fb3; background: #0f2342; cursor: pointer; }
+    button.primary:hover { border-color: var(--accent); }
+    #terminal {
+      padding: 12px; height: calc(100vh - 70px); /* header ~70px */
+    }
+    .hint { color: var(--muted); font-size: 12px; }
+    .hidden { display: none; }
+  </style>
+  <!-- xterm.js & fit addon -->
+  <link rel="stylesheet" href="https://unpkg.com/xterm/css/xterm.css">
+  <script src="https://unpkg.com/xterm/lib/xterm.js"></script>
+  <script src="https://unpkg.com/xterm-addon-fit/lib/xterm-addon-fit.js"></script>
+</head>
+<body>
+  <header>
+    <div class="row">
+      <input id="host" placeholder="Host/IP (contoh: 192.168.1.10)" />
+      <input id="port" class="short" type="number" value="22" placeholder="Port" />
+      <input id="username" placeholder="Username" />
+      <select id="authMode">
+        <option value="password">Password</option>
+        <option value="key">Private Key</option>
+      </select>
+      <input id="password" placeholder="Password" type="password" />
+      <textarea id="privateKey" class="hidden" placeholder="Tempel private key PEM di sini" rows="2"></textarea>
+      <input id="passphrase" class="hidden" placeholder="Passphrase (opsional)" type="password" />
+      <button id="connectBtn" class="primary">Connect</button>
+    </div>
+    <div class="row">
+      <span class="hint">Tips: Setelah connect, ketik perintah di terminal di bawah.</span>
+    </div>
+  </header>
+
+  <div id="terminal"></div>
+
+  <script>
+    // Setup terminal
+    const term = new window.Terminal({
+      convertEol: true,
+      cursorBlink: true,
+      fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
+      fontSize: 14,
+      theme: {
+        background: '#0b1020',
+        foreground: '#e6e8ee',
+        cursor: '#3ea6ff',
+        selection: '#1a2b55'
+      }
+    });
+    const fitAddon = new window.FitAddon.FitAddon();
+    term.loadAddon(fitAddon);
+    term.open(document.getElementById('terminal'));
+    fitAddon.fit();
+
+    let ws = null;
+    let connected = false;
+
+    // Resize handling
+    const sendResize = () => {
+      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+      const cols = term.cols;
+      const rows = term.rows;
+      ws.send(JSON.stringify({ type: 'resize', cols, rows }));
+    };
+    window.addEventListener('resize', () => { fitAddon.fit(); sendResize(); });
+
+    // UI elements
+    const hostEl = document.getElementById('host');
+    const portEl = document.getElementById('port');
+    const userEl = document.getElementById('username');
+    const passEl = document.getElementById('password');
+    const authModeEl = document.getElementById('authMode');
+    const keyEl = document.getElementById('privateKey');
+    const passphraseEl = document.getElementById('passphrase');
+    const connectBtn = document.getElementById('connectBtn');
+
+    authModeEl.addEventListener('change', () => {
+      const mode = authModeEl.value;
+      if (mode === 'password') {
+        passEl.classList.remove('hidden');
+        keyEl.classList.add('hidden');
+        passphraseEl.classList.add('hidden');
+      } else {
+        passEl.classList.add('hidden');
+        keyEl.classList.remove('hidden');
+        passphraseEl.classList.remove('hidden');
+      }
+    });
+
+    // Connect logic
+    connectBtn.addEventListener('click', () => {
+      if (connected) {
+        term.writeln('\r\nAlready connected.');
+        return;
+      }
+
+      const host = hostEl.value.trim();
+      const port = Number(portEl.value || 22);
+      const username = userEl.value.trim();
+      const authMode = authModeEl.value;
+
+      if (!host || !username) {
+        term.writeln('\x1b[31m[!] Host dan Username wajib diisi.\x1b[0m');
+        return;
+      }
+
+      if (ws) {
+        try { ws.close(); } catch {}
+      }
+
+      ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ssh`);
+
+      ws.addEventListener('open', () => {
+        term.writeln('[Client] WebSocket opened. Connecting to SSH...');
+
+        const payload = {
+          type: 'connect',
+          host,
+          port,
+          username
+        };
+
+        if (authMode === 'password') {
+          payload.password = passEl.value;
+        } else {
+          payload.privateKey = keyEl.value || null;
+          payload.passphrase = passphraseEl.value || null;
+        }
+
+        ws.send(JSON.stringify(payload));
+        // send initial size
+        sendResize();
+      });
+
+      ws.addEventListener('message', (ev) => {
+        try {
+          const msg = JSON.parse(ev.data);
+          if (msg.type === 'data') {
+            term.write(msg.data);
+          } else if (msg.type === 'status') {
+            term.writeln(`\r\n[Status] ${msg.data}`);
+            if (/connected/i.test(msg.data)) connected = true;
+          } else if (msg.type === 'error') {
+            term.writeln(`\r\n\x1b[31m[Error]\x1b[0m ${msg.data}`);
+          }
+        } catch {
+          // raw data fallthrough
+          term.write(ev.data);
+        }
+      });
+
+      ws.addEventListener('close', () => {
+        connected = false;
+        term.writeln('\r\n[Client] WebSocket closed.');
+      });
+
+      ws.addEventListener('error', (e) => {
+        term.writeln('\r\n\x1b[31m[Client] WebSocket error.\x1b[0m');
+      });
+    });
+
+    // Terminal -> server input
+    term.onData((data) => {
+      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+      ws.send(JSON.stringify({ type: 'input', data }));
+    });
+
+    // Initial greeting
+    term.writeln('Web SSH ready. Isi host/username, pilih auth, lalu klik Connect.');
+    term.write('$ ');
+  </script>
+</body>
+</html>
